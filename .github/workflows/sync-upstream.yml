@@ -1,0 +1,86 @@
+
+name: Sync GLPI Upstream
+
+on:
+  schedule:
+    # Ogni giorno alle 05:00 UTC
+    - cron: "0 5 * * *"
+
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: glpi-upstream-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Synchronize with GLPI
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout fork
+        uses: actions/checkout@v7.0.1
+        with:
+          ref: 12.0/bugfixes
+          fetch-depth: 0
+          token: ${{ secrets.UPSTREAM_SYNC_TOKEN }}
+
+      - name: Backup custom workflows
+        run: |
+          mkdir -p /tmp/custom-workflows
+
+          cp .github/workflows/sync-upstream.yml \
+             /tmp/custom-workflows/
+
+          cp .github/workflows/security-scan.yml \
+             /tmp/custom-workflows/
+
+          cp .github/workflows/docker-security-scan.yml \
+             /tmp/custom-workflows/
+
+      - name: Fetch upstream
+        run: |
+          git remote add upstream \
+            https://github.com/glpi-project/glpi.git
+
+          git fetch upstream 12.0/bugfixes
+
+      - name: Reset to upstream
+        run: |
+          git reset --hard upstream/12.0/bugfixes
+
+      - name: Restore custom workflows
+        run: |
+          mkdir -p .github/workflows
+
+          cp /tmp/custom-workflows/*.yml \
+             .github/workflows/
+
+      - name: Install gh-actions-lock
+        run: |
+          gh extension install github/gh-actions-lock
+
+      - name: Regenerate actions.lock
+        env:
+          GH_TOKEN: ${{ secrets.UPSTREAM_SYNC_TOKEN }}
+        run: |
+          gh actions-lock
+
+      - name: Commit customizations
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email \
+            "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add .github/workflows/
+
+          if ! git diff --cached --quiet; then
+            git commit -m "Preserve custom GitHub Actions configuration"
+          fi
+
+      - name: Push synchronized branch
+        run: |
+          git push origin 12.0/bugfixes --force
