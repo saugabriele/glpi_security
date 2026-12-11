@@ -1,56 +1,117 @@
-name: "Security scan"
 
-permissions:
-  contents: "read"
+name: Security Scan
 
 on:
   push:
     branches:
-      - main
+      - "12.0/bugfixes"
   pull_request:
+    branches:
+      - "12.0/bugfixes"
+  schedule:
+    - cron: "30 5 * * *"
   workflow_dispatch:
 
+permissions:
+  contents: read
+  security-events: write
+
 concurrency:
-  group: "${{ github.workflow }}-${{ github.ref }}"
+  group: security-scan-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  security-scan:
-    # Let tier repositories opt out of running the scan on a push event
-    # (e.g. a private mirror branch)
-    if: github.repository == 'glpi-project/glpi' || github.event_name != 'push' || vars.CI_SKIP_PUSH != 'true'
-    name: "Security scan"
-    runs-on: "${{ vars.CI_RUNNER_LABEL || 'ubuntu-latest' }}"
-    env:
-      COMPOSE_FILE: ".github/actions/docker-compose-app.yml"
-      APPLICATION_ROOT: "${{ github.workspace }}"
-      PHP_IMAGE: "githubactions-php-apache:8.5"
-      UPDATE_FILES_ACL: true
+  security:
+    name: Trivy SCA, SBOM and Semgrep SAST
+    runs-on: ubuntu-latest
+
     steps:
-      - name: "Set env"
-        run: |
-          echo "APP_CONTAINER_HOME=${{ runner.temp }}/app_home" >> $GITHUB_ENV
-      - name: "Checkout"
-        uses: "actions/checkout@v7.0.1"
-      - name: "Restore dependencies cache"
-        uses: actions/cache@v6.1.0
+      # CHECKOUT
+      - name: Checkout repository
+        uses: actions/checkout@v7.0.1
+
+      # 1. SBOM - COMPONENT INVENTORY AND VULNERABILITIES
+      - name: Generate CycloneDX SBOM
+        uses: aquasecurity/trivy-action@v0.36.0
         with:
-          path: |
-            ${{ env.APP_CONTAINER_HOME }}/.cache/composer/
-            ${{ env.APP_CONTAINER_HOME }}/.npm/_cacache/
-          key: "app_home_deps-8.5-${{ hashFiles('composer.lock', 'package-lock.json') }}"
-          restore-keys: |
-            app_home_deps-8.5-
-            app_home_deps-
-      - name: "Initialize containers"
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln
+          format: cyclonedx
+          output: glpi-sbom.cdx.json
+
+      # 2. SCA - DEPENDENCY VULNERABILITIES AND LICENSES
+      - name: Trivy SCA scan
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln,license
+          format: json
+          output: glpi-sca-results.json
+
+      # 3. SAST - SOURCE CODE ANALYSIS
+      - name: Install Semgrep
+        run: pipx install semgrep
+
+      - name: Run Semgrep SAST
         run: |
-          .github/actions/init_containers-start.sh
-      - name: "Show versions"
-        run: |
-          .github/actions/init_show-versions.sh
-      - name: "Build dependencies / translations"
-        run: |
-          docker compose exec -T app .github/actions/init_build.sh
-      - name: "Psalm security scan"
-        run: |
-          docker compose exec -T app vendor/bin/psalm --long-progress --output-format=github
+          semgrep scan \
+            --config auto \
+            --sarif \
+            --output glpi-sast-results.sarif \
+            .
+
+      # GENERATE TRIVY SARIF
+      - name: Generate Trivy SARIF
+        if: always()
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln,license
+          format: sarif
+          output: trivy-results.sarif
+
+      # PUBLISH TRIVY RESULTS
+      - name: Publish Trivy SARIF
+        if: always() && hashFiles('trivy-results.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v4.39.5
+        with:
+          sarif_file: trivy-results.sarif
+          category: trivy-sca
+
+      # PUBLISH SEMGREP RESULTS
+      - name: Publish Semgrep SARIF
+        if: always() && hashFiles('glpi-sast-results.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v4.39.5
+        with:
+          sarif_file: glpi-sast-results.sarif
+          category: semgrep-sast
+
+      # ARTIFACT 1 - SBOM
+      - name: Upload SBOM
+        if: always() && hashFiles('glpi-sbom.cdx.json') != ''
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: glpi-sbom-cyclonedx
+          path: glpi-sbom.cdx.json
+          retention-days: 30
+
+      # ARTIFACT 2 - SCA
+      - name: Upload SCA report
+        if: always() && hashFiles('glpi-sca-results.json') != ''
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: glpi-sca-report
+          path: glpi-sca-results.json
+          retention-days: 30
+
+      # ARTIFACT 3 - SAST
+      - name: Upload SAST report
+        if: always() && hashFiles('glpi-sast-results.sarif') != ''
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: glpi-sast-report
+          path: glpi-sast-results.sarif
+          retention-days: 30
